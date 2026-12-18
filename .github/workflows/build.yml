@@ -1,0 +1,92 @@
+name: build
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 */6 * * *"  # rebuild images whose base image changed
+    - cron: "17 3 * * 1"    # weekly rebuild of all images for OS package updates
+  push:
+    branches:
+      - main
+    paths:
+      - nodejs/**
+      - java/**
+      - java-pelican/**
+      - .github/workflows/build.yml
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          ALL: ${{ github.event_name != 'schedule' || github.event.schedule == '17 3 * * 1' }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          image="ghcr.io/${OWNER,,}/images"
+          entries=()
+          # <family>/<version>/Dockerfile becomes tag <family up to the first '-'>_<version>
+          for file in nodejs/*/Dockerfile java/*/Dockerfile java-pelican/*/Dockerfile; do
+            family=${file%%/*}
+            version=$(basename "$(dirname "$file")")
+            tag="${family%%-*}_$version"
+            base=$(awk '/^FROM/ {print $NF; exit}' "$file")
+            digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -r .digest || true)
+            if [ -z "$digest" ]; then echo "::warning::$tag: cannot read base $base"; digest=unknown; fi
+            current=$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Image}}' 2>/dev/null \
+              | jq -r '.config.Labels["pl.pshost.base.digest"] // empty' || true)
+            echo "$tag: base $base $digest, built from ${current:-nothing}"
+            if [ "$ALL" = true ] || [ "$digest" != "$current" ]; then
+              entries+=("{\"tag\":\"$tag\",\"context\":\"$family\",\"file\":\"$file\",\"digest\":\"$digest\"}")
+            fi
+          done
+          matrix=$(IFS=,; echo "{\"include\":[${entries[*]}]}")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.matrix).include[0] != null
+    name: "images:${{ matrix.tag }}"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - id: owner
+        run: echo "lower=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.context }}
+          file: ./${{ matrix.file }}
+          platforms: linux/amd64
+          pull: true
+          no-cache: true
+          provenance: false
+          push: true
+          labels: |
+            pl.pshost.base.digest=${{ matrix.digest }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: ghcr.io/${{ steps.owner.outputs.lower }}/images:${{ matrix.tag }}
+      - name: Check
+        env:
+          IMAGE: ghcr.io/${{ steps.owner.outputs.lower }}/images:${{ matrix.tag }}
+        run: |
+          case "${{ matrix.tag }}" in
+            nodejs_*) docker run --rm --entrypoint node "$IMAGE" --version ;;
+            java_*) docker run --rm --entrypoint java "$IMAGE" -version ;;
+          esac
