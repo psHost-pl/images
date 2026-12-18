@@ -27,7 +27,8 @@ RUN         apt update \
                 libnss3 \
                 tini
 
-RUN         npm install --global npm@latest typescript ts-node @types/node tsx
+# TypeScript 7 is native and has no JS API, which ts-node needs.
+RUN         npm install --global npm@latest typescript@6 ts-node @types/node tsx
 
 # install pnpm
 RUN         npm install -g corepack
